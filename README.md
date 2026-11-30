@@ -4,6 +4,8 @@ Python reader for the binary data files written by **RPG HATPRO** microwave radi
 
 Each reader decodes one file type byte-by-byte according to the format definitions in Appendix A of the *RPG MWR STD Software Manual* (2015 edition, p. 133 onward) and returns the contents as a Python `dict`.
 
+`rpg_to_ascii.py` writes the same records as the ASCII files defined in Appendix B. The output name is the binary name plus `.ASC`.
+
 This repository contains the scripts only. HATPRO data files are not included.
 
 ## Supported file types
@@ -107,12 +109,27 @@ python main.py
 
 `rpg_file_type_diagram.py` draws the dependencies between HATPRO file types (LV0 → BRT → retrieved products) with `networkx`.
 
+### ASCII files
+
+`rpg_to_ascii.py` reads a binary product and writes Appendix B text. It uses only the Python standard library. SPC is written with the BRT layout (file code 666667) and ATS with the ATN layout (file code 7757565). The rain column is bit 0 of the flag byte. A BLB scan stores rain in bit 1 and the quadrant in bits 6 and 7 of the same byte. LV0 gain is written in mV/K.
+
+```bash
+python rpg_to_ascii.py /path/to/220612.BRT
+python rpg_to_ascii.py /path/to/day_directory
+python rpg_to_ascii.py -o /path/to/output /path/to/230614.SPC /path/to/230614.ATS
+```
+
+A directory is scanned one level deep. Files that already end in `.ASC`, `.NC` or `.BUF` are skipped. `220612.BRT` becomes `220612.BRT.ASC`. Without `-o`, the text file is written next to the binary and replaces an existing `.ASC` of the same name.
+
+Supported products: BRT, SPC, ATN, ATS, IWV, LWP, MET, TPC, CMP.TPC, TPB, HPC, LPR, IRT, BLB, STA, CBH, BLH, HKD, LV0. The HPC relative-humidity block is included, and its minimum and maximum are printed.
+
 ## Repository layout
 
 ```
 read_rpg/
 ├── README.md
 ├── main.py                    # example driver; set rpg_dir to a local data directory
+├── rpg_to_ascii.py            # binary product to Appendix B ASCII (.ASC)
 ├── rpg_file_type_diagram.py   # diagram of file-type dependencies
 └── modules/
     └── rpg_reader.py          # RPGReader class, one read_* method per file type
@@ -122,7 +139,7 @@ read_rpg/
 
 - A missing path raises `FileNotFoundError`. `write_MainFormSize` still creates its output file when the path is new.
 - `read_abscal_clb` follows an inferred layout. The manual gives it no file code, so that method does not check one.
-- `.ATS` files with code 7757565 are not read. On one 2023 day the record layout matches ATN with 132 frequencies, but that code is not in the 2015 manual.
+- `.ATS` files with code 7757565 are not read by `RPGReader`. On one 2023 day the record layout matches ATN with 132 frequencies, but that code is not in the 2015 manual. `rpg_to_ascii.py` writes those files with the ATN ASCII layout.
 
 ## Reference
 
@@ -139,3 +156,4 @@ Version history (from `modules/rpg_reader.py`):
 - 0.3 (2020-11-11): LPR, BLB, STA, CBH, BLH, VLT, ABSCAL.HIS, LV0
 - 0.4 (2026-11-24): HPC relative-humidity block (A10(2)); HKD selection byte masked and read least-significant-bit first; BLB records hold `n_freq*(n_ang+1)` values; IRT old format (A12a); retrieval code 1 documented as quadratic regression; page comments aligned with the 2015 manual
 - 0.5 (2026-11-24): plain BLB elevations stay elevations, and coded angles split into elevation and azimuth; `brt_timeref` and `blb_timeref`; a missing file raises `FileNotFoundError`; each documented reader rejects a file code it does not define; MET reads wind speed, wind direction and rain rate when those additional-sensor bits are set
+- 0.1 of `rpg_to_ascii.py` (2026-11-30): binary BRT, SPC, ATN, ATS, IWV, LWP, MET, TPC, CMP.TPC, TPB, HPC, LPR, IRT, BLB, STA, CBH, BLH, HKD and LV0 written as Appendix B `.ASC` files. Checked against the HATPRO ASCII export for 12 June 2022 and 14 June 2023.
