@@ -6,6 +6,8 @@ Each reader decodes one file type byte-by-byte according to the format definitio
 
 `rpg_to_ascii.py` writes the same records as the ASCII files defined in Appendix B. The output name is the binary name plus `.ASC`.
 
+`rpg_to_netcdf.py` writes them as the netCDF-3 classic files of the HATPRO software. The output name is the binary name plus `.NC`.
+
 This repository contains the scripts only. HATPRO data files are not included.
 
 ## Supported file types
@@ -44,9 +46,10 @@ Not implemented: OLC (A6), WVL (A9), BLB old format (A13a, code 567845847), LV0 
 - `numpy` (the reader module; checked with 1.26 and 2.4)
 - `pandas`, `matplotlib` (imported by `main.py`)
 - `networkx`, `matplotlib` (only for `rpg_file_type_diagram.py`)
+- `numpy`, `netCDF4` (only for `rpg_to_netcdf.py`; checked with NumPy 2.4 and netCDF4 1.7)
 
 ```bash
-pip install numpy pandas matplotlib networkx
+pip install numpy pandas matplotlib networkx netCDF4
 ```
 
 `modules/rpg_reader.py` needs only `numpy`.
@@ -123,6 +126,40 @@ A directory is scanned one level deep. Files that already end in `.ASC`, `.NC` o
 
 Supported products: BRT, SPC, ATN, ATS, IWV, LWP, MET, TPC, CMP.TPC, TPB, HPC, LPR, IRT, BLB, STA, CBH, BLH, HKD, LV0. The HPC relative-humidity block is included, and its minimum and maximum are printed.
 
+### netCDF files
+
+`rpg_to_netcdf.py` reads a binary product and writes a netCDF-3 classic file. The manual (section 4.18) names the `.NC` suffix but does not list the variables. The layout is therefore taken from the files the HATPRO software wrote for 12 June 2022 and 14 June 2023: the same variable order, names, types, dimensions and attribute text. Attribute text is Latin-1, so the degree sign is one byte. Times are seconds since 1 January 2001. The rain flag is bit 0 of the flag byte. SPC uses the BRT layout and ATS the ATN layout, and the attenuation array keeps the export name `TBs`.
+
+```bash
+python rpg_to_netcdf.py /path/to/220612.BRT
+python rpg_to_netcdf.py /path/to/day_directory
+python rpg_to_netcdf.py -o /path/to/output /path/to/230614.SPC /path/to/230614.ATS
+python rpg_to_netcdf.py --station "Station name" --altitude 10 /path/to/day_directory
+python rpg_to_netcdf.py --settings local_settings.txt /path/to/day_directory
+```
+
+Directories, skipped suffixes and output names follow `rpg_to_ascii.py`: `220612.BRT` becomes `220612.BRT.NC`.
+
+The global attributes are the Local Settings strings of the HATPRO software: station name, system, serial number, altitude, longitude, latitude, comments and the two software versions. The binary files do not hold them. Give them with `--station`, `--system`, `--serial`, `--altitude`, `--longitude`, `--latitude`, `--comments`, `--radiometer-software`, `--host-software`, or in a settings file with one `key = value` per line (keys `station`, `system`, `serial`, `altitude`, `longitude`, `latitude`, `comments`, `radiometer_software`, `host_software`, `convention`). Command-line values replace file values. Unset strings are written blank. The convention defaults to `CF-1.0` and the system to `RPG-HATPRO`.
+
+A few export fields are not in the binary either:
+
+- `integration_time_per_sample`, `number_integrated_samples` and the STA `integrated_samples` are written as the HATPRO software wrote them on both sample days: 1, except 0 for LWP and LPR. The BLH value is left unset.
+- The LV0 altitude is left unset. LV0 `lon` and `lat` are the decimal degrees stored in the binary, although the export attributes describe DDMM.mmmm.
+- The BLB per-scan azimuth is the azimuth of the first scan angle.
+
+Supported products: BRT, SPC, ATN, ATS, IWV, LWP, MET, TPC, CMP.TPC, TPB, HPC, LPR, IRT, BLB, STA, CBH, BLH, HKD, LV0.
+
+Of the 35 export files of the two sample days, 25 are byte-identical to the converter output when the export's Local Settings strings are supplied. The other ten carry the same variables and data, with these differences:
+
+| Product | Difference | Reason |
+|---|---|---|
+| BRT (both days) | `time_reference` is 1 here, 67 and 192 in the export | The binary holds 1. The export value is not a time-zone flag |
+| ATS | `minimum_attenuations` differs at 102 of 132 frequencies | Here it is the binary minimum, which equals the data minimum and the export's own `.ASC`. In the export `.NC` it exceeds the maximum at 72 frequencies |
+| BLB (2023) | `azimuth_angle` is 0.0 where the export has 0.1 at two scans | The binary has no per-scan azimuth |
+| CBH, BLH | `units = "m"` on the height, none on the rain flag | The export adds `m` to both on one day and to neither on the other |
+| BRT, CBH, BLH, IRT | Order of some attributes | The export order is not the same on the two days |
+
 ## Repository layout
 
 ```
@@ -130,6 +167,7 @@ read_rpg/
 ├── README.md
 ├── main.py                    # example driver; set rpg_dir to a local data directory
 ├── rpg_to_ascii.py            # binary product to Appendix B ASCII (.ASC)
+├── rpg_to_netcdf.py           # binary product to HATPRO netCDF-3 classic (.NC)
 ├── rpg_file_type_diagram.py   # diagram of file-type dependencies
 └── modules/
     └── rpg_reader.py          # RPGReader class, one read_* method per file type
@@ -139,7 +177,8 @@ read_rpg/
 
 - A missing path raises `FileNotFoundError`. `write_MainFormSize` still creates its output file when the path is new.
 - `read_abscal_clb` follows an inferred layout. The manual gives it no file code, so that method does not check one.
-- `.ATS` files with code 7757565 are not read by `RPGReader`. On one 2023 day the record layout matches ATN with 132 frequencies, but that code is not in the 2015 manual. `rpg_to_ascii.py` writes those files with the ATN ASCII layout.
+- `.ATS` files with code 7757565 are not read by `RPGReader`. On one 2023 day the record layout matches ATN with 132 frequencies, but that code is not in the 2015 manual. `rpg_to_ascii.py` and `rpg_to_netcdf.py` write those files with the ATN layout.
+- `rpg_to_netcdf.py` names HKD GPS and flash-disk variables `GPS_longitude`, `GPS_latitude` and `flash_disk_capacity`. Those groups were off in both sample days, so no export was available to check the names. An LV0 slave instrument's ambient temperature and flags are read and not written, and the old IRT format (code 671112495) is written without wavelength and angle variables; neither case had an export to compare.
 
 ## Reference
 
@@ -157,3 +196,4 @@ Version history (from `modules/rpg_reader.py`):
 - 0.4 (2026-11-24): HPC relative-humidity block (A10(2)); HKD selection byte masked and read least-significant-bit first; BLB records hold `n_freq*(n_ang+1)` values; IRT old format (A12a); retrieval code 1 documented as quadratic regression; page comments aligned with the 2015 manual
 - 0.5 (2026-11-24): plain BLB elevations stay elevations, and coded angles split into elevation and azimuth; `brt_timeref` and `blb_timeref`; a missing file raises `FileNotFoundError`; each documented reader rejects a file code it does not define; MET reads wind speed, wind direction and rain rate when those additional-sensor bits are set
 - 0.1 of `rpg_to_ascii.py` (2026-11-30): binary BRT, SPC, ATN, ATS, IWV, LWP, MET, TPC, CMP.TPC, TPB, HPC, LPR, IRT, BLB, STA, CBH, BLH, HKD and LV0 written as Appendix B `.ASC` files. Checked against the HATPRO ASCII export for 12 June 2022 and 14 June 2023.
+- 0.1 of `rpg_to_netcdf.py` (2026-12-01): the same products written as netCDF-3 classic `.NC` files in the HATPRO export layout, with Local Settings global attributes from options or a settings file. Checked against the HATPRO netCDF export for 12 June 2022 and 14 June 2023: 25 of 35 files byte-identical, and the other ten differ only as listed under "netCDF files".
