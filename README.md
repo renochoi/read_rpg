@@ -28,7 +28,7 @@ Manual section and printed page number refer to the RPG MWR STD Software Manual 
 | A12a / A12b (p.141) | `.IRT` | Infrared radiometer temperatures (old and new format) | `read_irt` | 671112495 / 671112496 | Tested |
 | A13b (p.143) | `.BLB` | Boundary-layer BT profiles (new format) | `read_blb` | 567845848 | Tested |
 | A14 (p.144) | `.STA` | Stability indices | `read_sta` | 454532 | Tested |
-| A15b (p.147) | `CAL.LOG` | Calibration log, new version | `read_cal_log` | 657645 | Not tested |
+| A15b (p.147) | `CAL.LOG`, `*.LOG` | Calibration log, new version (gain, noise and tip-curve entries) | `read_cal_log` | 657645 | Tested (Anmyundo) |
 | A16 (p.151) | `.CBH` | Cloud base height | `read_cbh` | 67777499 | Tested |
 | A17 (p.151) | `.BLH` | Boundary-layer height | `read_blh` | 1777786 | Tested |
 | A18b (p.152) | `.VLT` | Channel voltages, new version | `read_vlt` | 362118747 | No sample file |
@@ -92,6 +92,28 @@ blb["blb_dat"][:, -1, :]        # 0° surface temperature, one value per channel
 `blb_elv` and `blb_azm` follow the manual coding `Ang = sign(El) * (|El| + 1000*Az)`. A plain elevation, such as 90, 30 or 4.2, is returned as that elevation with azimuth 0. A coded value such as 1267438.5 is 138.5° elevation and 267.4° azimuth.
 
 Housekeeping flags use the manual's bit numbering. `hkd_select[N]` is bit N, and bit 1 is the least significant bit of the first byte of `HKDSelect`. Index 0 is unused. A bit value of 0 means that group was not stored; the corresponding entries are `None`.
+
+Automatic calibration logs (`CAL.LOG` / `*.LOG`, A15b) use file code 657645. Sample types follow the manual mapping:
+
+| CalType | Meaning | Main fields |
+| --- | --- | --- |
+| 0 | Ambient / gain calibration | gain |
+| 1 | Noise calibration | gain, Tsys |
+| 2 | Tip-curve results | + tip status, LinCorr, ChiSqr, Tn |
+| 3 | Tip curve with full fit | + airmass, detector voltages, TauSuccess, Tau / LinFit |
+
+Tip status (`log_tcalstatus`, types 2 and 3 only): 2 = SUCCESS, 3 = FAILED; otherwise −1.
+
+```python
+cal = rpg.read_cal_log("/path/to/CAL 2024-07-25 to 2024-08-08.LOG")
+cal["log_caltype"]              # 0=gain, 1=noise, 2=tip, 3=tip with fit
+cal["log_gain"].shape           # (n_channels, n_samples)
+cal["log_tsys"]                 # NaN on gain-only samples
+cal["log_airmass"][i]           # airmass array for tip sample i, else None
+cal["log_tcalstatus"]           # 2=SUCCESS, 3=FAILED, -1 if not a tip sample
+```
+
+The old CAL.LOG format (A15a, code 657644) is not implemented. Tip-only fields are per-sample lists so the tip angle count can vary. A few archived Anmyundo logs under-count the tip total by one sample; the reader keeps those trailing tip records. Files with a mid-stream gap or corrupt CalType raise `ValueError`.
 
 ### Return conventions
 

@@ -19,6 +19,9 @@ HISTORY:
                 a reader rejects a file code it does not define; MET reads
                 wind speed, wind direction and rain rate when the additional-
                 sensor bits are set
+        0.6 (03-Dec-2026): CAL.LOG (A15b) reader tested on Anmyundo archives;
+                tip-curve Tau arrays follow TauSuccess; tip-only fields are
+                per-sample lists; debug print removed
 
 DESCRIPTION: Read all Levels of RPG HATPRO data file.
         A1: LWP-Files (*.LWP), Liquid Water Path
@@ -37,7 +40,7 @@ DESCRIPTION: Read all Levels of RPG HATPRO data file.
         A12b: IRT-Files (*.IRT), Infrared Radiometer Temperatures (new)
         A13b: BLB-Files (*.BLB), Boundary Layer BT Profiles (new)
         A14: STA-Files (*.STA), Stability Indices
-        A15b: (Unavailable) Structure of Calibration Log-File (CAL.LOG), new version
+        A15b: CAL.LOG, Calibration Log-File (new version)
         A16: CBH-Files (*.CBH), Cloud Base Height
         A17: BLH-Files (*.BLH), Boundary Layer Height
         A18b: VLT-Files (*.VLT), Channel Voltage File (new version)
@@ -796,257 +799,216 @@ class RPGReader:
                 'sta_dat': sta_dat}
 
     #
-    # A15b: CAL.LOG: Calibration Log-File, new version (p.147, RPG_MWR_STD_Software_Manual 2015)
+    # A15b: CAL.LOG: Calibration Log-File, new version (p.147–150,
+    # RPG_MWR_STD_Software_Manual 2015). File code 657645.
     #
-    def read_cal_log(self,f,*args):
+    def read_cal_log(self, f, *args):
+        '''Read an automatic-calibration log (CAL.LOG / *.LOG), new format.
+
+        Manual mapping (A15b, RPG MWR STD Software Manual 2015):
+
+        +---------+----------------------------------+------------------------------------------+
+        | CalType | Meaning                          | Main fields                              |
+        +---------+----------------------------------+------------------------------------------+
+        | 0       | Ambient / gain calibration       | gain                                     |
+        | 1       | Noise calibration                | gain, Tsys                               |
+        | 2       | Tip-curve results                | + tip status, LinCorr, ChiSqr, Tn        |
+        | 3       | Tip curve with full fit          | + airmass, detector voltages,            |
+        |         |                                  |   TauSuccess, Tau / LinFit               |
+        +---------+----------------------------------+------------------------------------------+
+
+        Tip status (TipCurveStat, types 2 and 3 only): 2 = SUCCESS, 3 = FAILED.
+        Tip-only fields are per-sample lists with None when that sample is not
+        type 3. Tau arrays and linear-fit parameters are stored only when
+        TauSuccess for that receiver-1 channel is non-zero (1 or 2 in the
+        Anmyundo files).
+        '''
 
         _require_file(f)
 
-        root = os.path.dirname(f)
-        file = os.path.basename(f)
-        fsze = os.path.getsize(f)
+        def _i32(fh):
+            raw = fh.read(4)
+            if len(raw) < 4:
+                raise EOFError('Unexpected end of CAL.LOG while reading an int.')
+            return struct.unpack('<i', raw)[0]
 
-        t_ref = datetime.strptime('20010101000000', "%Y%m%d%H%M%S")
-        log_caltype = []
-        log_time = []
-        log_tcalstatus = []
-        log_gain = []
-        log_tsys = []
-        log_lincor = []
-        log_chisqr = []
-        log_noise = []
-        log_n_tcalang = []
-        log_r1tcalflg = []
-        log_r2tcalflg = []
-        log_ch_dvol = []
-        log_tauflg = []
+        def _f32(fh):
+            raw = fh.read(4)
+            if len(raw) < 4:
+                raise EOFError('Unexpected end of CAL.LOG while reading a float.')
+            return struct.unpack('<f', raw)[0]
 
+        def _f32n(fh, n):
+            return [_f32(fh) for _ in range(n)]
 
-        with open(f, "rb") as f:
-            log_code      = struct.unpack('<i', f.read(4))[0]
+        t_ref = datetime(2001, 1, 1)
+        file_size = os.path.getsize(f)
+        with open(f, 'rb') as fh:
+            log_code = _i32(fh)
             _check_code(log_code, (657645,), 'CAL.LOG')
 
-            t = struct.unpack('<i', f.read(4))[0]
-            log_stime     = t_ref + timedelta(seconds=t)
-            t = struct.unpack('<i', f.read(4))[0]
-            log_etime     = t_ref + timedelta(seconds=t)
-            log_n_gain    = struct.unpack('<i', f.read(4))[0]
-            log_n_noise   = struct.unpack('<i', f.read(4))[0]
-            log_n_tcal    = struct.unpack('<i', f.read(4))[0]
-            log_n_r1ch    = struct.unpack('<i', f.read(4))[0]
-            log_n_r2ch    = struct.unpack('<i', f.read(4))[0]
-            log_chfreq    = []
-            for vname in range(log_n_r1ch + log_n_r2ch):
-                log_chfreq.append(struct.unpack('<f', f.read(4))[0] )
+            log_stime = t_ref + timedelta(seconds=_i32(fh))
+            log_etime = t_ref + timedelta(seconds=_i32(fh))
+            log_n_gain = _i32(fh)
+            log_n_noise = _i32(fh)
+            log_n_tcal = _i32(fh)
+            log_n_r1ch = _i32(fh)
+            log_n_r2ch = _i32(fh)
+            n_ch = log_n_r1ch + log_n_r2ch
+            log_chfreq = np.asarray(_f32n(fh, n_ch), dtype=np.float64)
 
-            print(log_n_gain, log_n_noise, log_n_tcal)
-            log_n = log_n_gain + log_n_noise + log_n_tcal
+            header_n = log_n_gain + log_n_noise + log_n_tcal
 
-            for i in range(log_n):
-                log_caltype.append(struct.unpack('<i', f.read(4))[0] )
+            caltype = []
+            times = []
+            tcalstatus = []
+            gains = []
+            tsys = []
+            lincor = []
+            chisqr = []
+            noise = []
+            n_tcalang = []
+            airmass = []
+            r1tcalflg = []
+            r2tcalflg = []
+            ch_dvol = []
+            tauflg = []
+            tauarray = []
+            tauoffset = []
+            tauslope = []
 
-                t = struct.unpack('<i', f.read(4))[0]
-                log_time.append( t_ref + timedelta(seconds=t) )
+            def _read_one(expected_index):
+                pos = fh.tell()
+                if pos + 8 > file_size:
+                    return False
+                ctype = _i32(fh)
+                if ctype not in (0, 1, 2, 3):
+                    if expected_index < header_n:
+                        raise ValueError(
+                            'CAL.LOG sample %d at byte %d has CalType %d '
+                            '(expected 0–3). The file may be truncated or '
+                            'corrupt.' % (expected_index, pos, ctype))
+                    fh.seek(pos)
+                    return False
 
-                if     int(log_caltype[i]) == 0:
-                    log_tcalstatus.append( 0 )
-                elif   int(log_caltype[i]) == 1:
-                    log_tcalstatus.append( 0 )
-                else: #int(log_caltype[i]) == 2,3:
-                    log_tcalstatus.append( struct.unpack('<i', f.read(4))[0] )
+                caltype.append(ctype)
+                times.append(t_ref + timedelta(seconds=_i32(fh)))
 
-                tmp = []
-                for vname in range(log_n_r1ch + log_n_r2ch):
-                    tmp.append( struct.unpack('<f', f.read(4))[0] )
-                if i == 0: log_gain = np.c_[tmp]
-                else:      log_gain = np.c_[log_gain, tmp]
+                if ctype in (2, 3):
+                    tcalstatus.append(_i32(fh))
+                else:
+                    tcalstatus.append(-1)
 
+                gains.append(_f32n(fh, n_ch))
 
-                if     int(log_caltype[i]) == 0:
-                    tmp = []
-                    for vname in range(log_n_r1ch + log_n_r2ch):
-                        tmp.append( -999.0 )
-                    if i == 0: log_tsys = np.c_[tmp]
-                    else:      log_tsys = np.c_[log_tsys, tmp]
-                else: #int(log_caltype[i]) == 1,2,3:
-                    tmp = []
-                    for vname in range(log_n_r1ch + log_n_r2ch):
-                        tmp.append(struct.unpack('<f', f.read(4))[0] )
-                    if i == 0: log_tsys = np.c_[tmp]
-                    else:      log_tsys = np.c_[log_tsys, tmp]
+                if ctype != 0:
+                    tsys.append(_f32n(fh, n_ch))
+                else:
+                    tsys.append([np.nan] * n_ch)
 
-                if     int(log_caltype[i]) == 0:
-                    tmp = []
-                    for vname in range(log_n_r1ch + log_n_r2ch):
-                        tmp.append( -999.0 )
-                    if i == 0: log_lincor = np.c_[tmp]
-                    else:       log_lincor = np.c_[log_lincor, tmp]
-                    tmp = []
-                    for vname in range(log_n_r1ch + log_n_r2ch):
-                        tmp.append( -999.0 )
-                    if i == 0: log_chisqr = np.c_[tmp]
-                    else:      log_chisqr = np.c_[log_chisqr, tmp]
-                    tmp = []
-                    for vname in range(log_n_r1ch + log_n_r2ch):
-                        tmp.append( -999.0 )
-                    if i == 0: log_noise = np.c_[tmp]
-                    else:      log_noise = np.c_[log_noise, tmp]
-                elif   int(log_caltype[i]) == 1:
-                    tmp = []
-                    for vname in range(log_n_r1ch + log_n_r2ch):
-                        tmp.append( -999.0 )
-                    if i == 0: log_lincor = np.c_[tmp]
-                    else:       log_lincor = np.c_[log_lincor, tmp]
-                    tmp = []
-                    for vname in range(log_n_r1ch + log_n_r2ch):
-                        tmp.append( -999.0 )
-                    if i == 0: log_chisqr = np.c_[tmp]
-                    else:      log_chisqr = np.c_[log_chisqr, tmp]
-                    tmp = []
-                    for vname in range(log_n_r1ch + log_n_r2ch):
-                        tmp.append( -999.0 )
-                    if i == 0: log_noise = np.c_[tmp]
-                    else:      log_noise = np.c_[log_noise, tmp]
-                else: #int(log_caltype[i]) == 1,2,3:
-                    tmp = []
-                    for vname in range(log_n_r1ch + log_n_r2ch):
-                        tmp.append(struct.unpack('<f', f.read(4))[0] )
-                    if i == 0: log_lincor = np.c_[tmp]
-                    else:       log_lincor = np.c_[log_lincor, tmp]
-                    tmp = []
-                    for vname in range(log_n_r1ch + log_n_r2ch):
-                        tmp.append(struct.unpack('<f', f.read(4))[0] )
-                    if i == 0: log_chisqr = np.c_[tmp]
-                    else:      log_chisqr = np.c_[log_chisqr, tmp]
-                    tmp = []
-                    for vname in range(log_n_r1ch + log_n_r2ch):
-                        tmp.append(struct.unpack('<f', f.read(4))[0] )
-                    if i == 0: log_noise = np.c_[tmp]
-                    else:      log_noise = np.c_[log_noise, tmp]
+                if ctype in (2, 3):
+                    lincor.append(_f32n(fh, n_ch))
+                    chisqr.append(_f32n(fh, n_ch))
+                    noise.append(_f32n(fh, n_ch))
+                else:
+                    lincor.append([np.nan] * n_ch)
+                    chisqr.append([np.nan] * n_ch)
+                    noise.append([np.nan] * n_ch)
 
-                if int(log_caltype[i]) == 3: 
-                    log_n_tcalang.append( struct.unpack('<i', f.read(4))[0] )
-                    tmp = []
+                if ctype == 3:
+                    n_ang = _i32(fh)
+                    n_tcalang.append(n_ang)
+                    airmass.append(np.asarray(_f32n(fh, n_ang), dtype=np.float64))
+                    r1tcalflg.append(_i32(fh))
+                    r2tcalflg.append(_i32(fh))
+                    # One voltage series per receiver-1 channel: n_ang sky
+                    # elevations plus the ambient/hot target.
+                    dvol = np.empty((log_n_r1ch, n_ang + 1), dtype=np.float64)
+                    for ch in range(log_n_r1ch):
+                        dvol[ch, :] = _f32n(fh, n_ang + 1)
+                    ch_dvol.append(dvol)
 
-                    for vname in range(int(log_n_tcalang[i])):
-                        tmp.append(struct.unpack('<f', f.read(4))[0] )
-                    if i == 0: log_airmass = np.c_[tmp]
-                    else:      log_airmass = np.c_[log_airmass, tmp]
-                    log_r1tcalflg.append(struct.unpack('<i', f.read(4))[0] )
-                    log_r2tcalflg.append(struct.unpack('<i', f.read(4))[0] )
-                    tmp = []
-                    for vname in range(log_n_r1ch):
-                        for tname in range(log_n_tcalang[i] + 1):
-                            tmp.append(struct.unpack('<f', f.read(4))[0] )
-                    if i == 0: log_ch_dvol = np.c_[tmp]
-                    else:      log_ch_dvol = np.c_[log_ch_dvol, tmp]
-                    tmp = []
-                    for vname in range(log_n_r1ch):
-                        tmp.append(struct.unpack('<i', f.read(4))[0] )
-                    if i == 0: log_tauflg = np.c_[tmp]
-                    else:      log_tauflg = np.c_[log_tauflg, tmp]
-                    tmp = []
-                    tmp_offset = []
-                    tmp_slope  = []
-                    for vname in range(log_n_r1ch):
-                        for tname in range( int(log_n_tcalang[-1]) ):
-                            tmp.append(struct.unpack('<f', f.read(4))[0] )
-                        tmp_offset.append(struct.unpack('<f', f.read(4))[0] )
-                        tmp_slope.append(struct.unpack('<f', f.read(4))[0] )
-                    if i == 0: 
-                        log_tauarray  = np.c_[tmp]
-                        log_tauoffset = np.c_[tmp_offset]
-                        log_tauslope  = np.c_[tmp_slope]
-                    else:
-                        log_tauarray  = np.c_[log_tauarray, tmp]
-                        log_tauoffset = np.c_[log_tauoffset, tmp_offset]
-                        log_tauslope  = np.c_[log_tauslope, tmp_slope]
-                else: #int(log_caltype[i]) == 0,1,2:
-                    log_n_tcalang.append( -1 )
-                    tmp = []
+                    tau_success = np.asarray(
+                        [_i32(fh) for _ in range(log_n_r1ch)], dtype=np.int32)
+                    tauflg.append(tau_success)
 
-                    for vname in range( 6 ):
-                        tmp.append( -999.0 )
-                    if i == 0: log_airmass = np.c_[tmp]
-                    else:      log_airmass = np.c_[log_airmass, tmp]
-                    log_r1tcalflg.append( 0 )
-                    log_r2tcalflg.append( 0 )
-                    tmp = []
-                    for vname in range(log_n_r1ch):
-                        for tname in range( 6 + 1 ):
-                            tmp.append( -999.0 )
-                    if i == 0: log_ch_dvol = np.c_[tmp]
-                    else:      log_ch_dvol = np.c_[log_ch_dvol, tmp]
-                    tmp = []
-                    for vname in range(log_n_r1ch):
-                        tmp.append( 0 )
-                    if i == 0: log_tauflg = np.c_[tmp]
-                    else:      log_tauflg = np.c_[log_tauflg, tmp]
-                    tmp = []
-                    tmp_offset = []
-                    tmp_slope  = []
-                    for vname in range(log_n_r1ch):
-                        for tname in range( 6 ):
-                            tmp.append( -999.0 )
-                        tmp_offset.append( -999.0 )
-                        tmp_slope.append( -999.0 )
-                    if i == 0: 
-                        log_tauarray  = np.c_[tmp]
-                        log_tauoffset = np.c_[tmp_offset]
-                        log_tauslope  = np.c_[tmp_slope]
-                    else:
-                        log_tauarray  = np.c_[log_tauarray, tmp]
-                        log_tauoffset = np.c_[log_tauoffset, tmp_offset]
-                        log_tauslope  = np.c_[log_tauslope, tmp_slope]
+                    # Manual: TauArr / LinFit only when TauSuccess != 0.
+                    # Anmyundo files use 1 (tau ok) and 2 (tau and skydip ok).
+                    tau = [None] * log_n_r1ch
+                    offset = np.full(log_n_r1ch, np.nan, dtype=np.float64)
+                    slope = np.full(log_n_r1ch, np.nan, dtype=np.float64)
+                    for ch in range(log_n_r1ch):
+                        if tau_success[ch] != 0:
+                            tau[ch] = np.asarray(_f32n(fh, n_ang), dtype=np.float64)
+                            offset[ch] = _f32(fh)
+                            slope[ch] = _f32(fh)
+                    tauarray.append(tau)
+                    tauoffset.append(offset)
+                    tauslope.append(slope)
+                else:
+                    n_tcalang.append(None)
+                    airmass.append(None)
+                    r1tcalflg.append(None)
+                    r2tcalflg.append(None)
+                    ch_dvol.append(None)
+                    tauflg.append(None)
+                    tauarray.append(None)
+                    tauoffset.append(None)
+                    tauslope.append(None)
+                return True
 
+            # Header counts are usually exact. A few Anmyundo files under-count
+            # by one tip record, so keep reading while a complete sample remains.
+            i = 0
+            while i < header_n:
+                if not _read_one(i):
+                    break
+                i += 1
+            while True:
+                pos = fh.tell()
+                if pos >= file_size:
+                    break
+                if not _read_one(i):
+                    break
+                i += 1
 
-        f.close()
+            leftover = fh.read()
+            if leftover and any(byte != 0 for byte in leftover):
+                raise ValueError(
+                    'CAL.LOG has %d non-zero trailing byte(s) after %d samples.'
+                    % (len(leftover), len(caltype)))
 
-
-        return {'log_code': log_code,           #CAL.LOG -File Code (=657645)
-                'log_stime': log_stime,         #Time of first sample
-                'log_etime': log_etime,         #Time of latest sample
-                'log_n_gain': log_n_gain,       #NNumber of recorded gain cal. samples
-                'log_n_noise': log_n_noise,     #NNumber of recorded noise cal. samples
-                'log_n_tcal': log_n_tcal,       #NNumber of recorded tip curve cal. samples
-                'log_n_r1ch': log_n_r1ch,       #NNumber of receiver 1 channels
-                'log_n_r2ch': log_n_r2ch,       #NNumber of receiver 2 channels
-                'log_chfreq' : log_chfreq,      #Frequencies of Rec1 and Rec2 [GHz]
-
-                'log_caltype' : log_caltype,    #Type of calibration sample 
-                                                # (0=gain, 1=noise, 2=tip curve results, 
-                                                # 3=tip curve with full fit information)
-                'log_time' : log_time,          #Time of gain calibration sample (# of sec. since 1.1.2001)
-                'log_tcalstatus':log_tcalstatus,#Status of tip curve calibration (only if CalType1=2 or 3)
-                                                # 3 = FAILED, 2 = SUCCESS
-                'log_gain' : log_gain,          #Receiver gains for all channels, entry #n [V/K]
-                'log_tsys' : log_tsys,          #System noise temps of calibration sample 
-                                                # (only if CalType1=1 or CalType1=2 or CalType1=3) [K] 
-                'log_lincor' : log_lincor,      #Linear correlations for calibration sample 1 
-                                                # (only if CalType1=2 or 3)
-                'log_chisqr' : log_chisqr,      #Chi square factors for calibration sample 1 
-                                                # (only if CalType1=2 or 3)
-                'log_noise' : log_noise,        #Noise source temperatures for calibration sample 1 
-                                                # (only if CalType1=2 or 3)
-
-                'log_n_tcalang' : log_n_tcalang,#Number of sky tip for calibration sample 1 
-                                                # (only if CalType1= 3)
-                'log_airmass' : log_airmass,    #HAirmass array (only if CalType1=3)
-                'log_r1tcalflg' : log_r1tcalflg,#1=Skydip enabled for Receiver 1, 0=disabled
-                'log_r2tcalflg' : log_r2tcalflg,#1=Skydip enabled for Receiver 1, 0=disabled
-                'log_ch_dvol' : log_ch_dvol,    #Sky dip detector voltages (only if CalType1=3). 
-                                                # For each frequency the det. Voltage is given at all angles. 
-                                                # The last entry is the voltage on the hot target
-                'log_tauflg' : log_tauflg,      #Flag that indicates if the Tau calculation during 
-                                                # the skydip was successful (0=no, 1=yes, 2=yes, also 
-                                                # skydip successful) (only if CalType1=3)
-
-                'log_tauarray' : log_tauarray,  #Tau array for channel 1 
-                                                # (only if CalType1=3 and TauSuccess1[0]=1)
-                'log_tauosffset': log_tauoffset,#Linear Fit parameter A (offset) for channel 1 
-                                                # (only if CalType1=3 and TauSuccess1[0]=1)
-                'log_tauslope' : log_tauslope}  #Linear Fit parameter B (slope) for channel 1 
-                                                # (only if CalType1=3 and TauSuccess1[0]=1)
+        log_n = len(caltype)
+        return {
+            'log_code': log_code,             # CAL.LOG file code (=657645)
+            'log_stime': log_stime,           # Time of first sample (header)
+            'log_etime': log_etime,           # Time of latest sample (header)
+            'log_n': log_n,                   # Samples actually read
+            'log_n_header': header_n,         # N_Gain + N_Noise + N_SkyTip
+            'log_n_gain': log_n_gain,         # Number of gain calibrations
+            'log_n_noise': log_n_noise,       # Number of noise calibrations
+            'log_n_tcal': log_n_tcal,         # Number of tip-curve calibrations
+            'log_n_r1ch': log_n_r1ch,         # Receiver 1 channel count
+            'log_n_r2ch': log_n_r2ch,         # Receiver 2 channel count
+            'log_chfreq': log_chfreq,         # Frequencies of Rec1+Rec2 [GHz]
+            'log_caltype': np.asarray(caltype, dtype=np.int32),
+            'log_time': times,                # Sample times (datetime)
+            'log_tcalstatus': np.asarray(tcalstatus, dtype=np.int32),
+            'log_gain': np.asarray(gains, dtype=np.float64).T,       # (n_ch, n)
+            'log_tsys': np.asarray(tsys, dtype=np.float64).T,        # NaN if unused
+            'log_lincor': np.asarray(lincor, dtype=np.float64).T,    # NaN if unused
+            'log_chisqr': np.asarray(chisqr, dtype=np.float64).T,    # NaN if unused
+            'log_noise': np.asarray(noise, dtype=np.float64).T,      # NaN if unused
+            'log_n_tcalang': n_tcalang,       # Tip angle count, or None
+            'log_airmass': airmass,           # Airmass array, or None
+            'log_r1tcalflg': r1tcalflg,       # Skydip enabled for receiver 1, or None
+            'log_r2tcalflg': r2tcalflg,       # Skydip enabled for receiver 2, or None
+            'log_ch_dvol': ch_dvol,           # Tip voltages (n_r1, n_ang+1), or None
+            'log_tauflg': tauflg,             # TauSuccess per Rec1 channel, or None
+            'log_tauarray': tauarray,         # Per-channel tau arrays / None entries
+            'log_tauoffset': tauoffset,       # Linear-fit offsets A, or None
+            'log_tauslope': tauslope,         # Linear-fit slopes B, or None
+        }
 
     #
     # A16: CBH: Cloud Base Height (p.151, RPG_MWR_STD_Software_Manual 2015)
